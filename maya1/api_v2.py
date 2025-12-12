@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from .model_loader import Maya1Model
 from .prompt_builder import Maya1PromptBuilder
 from .snac_decoder import SNACDecoder
+from .snac_decoder_client import SNACDecoderClient
 from .pipeline import Maya1Pipeline
 from .streaming_pipeline import Maya1SlidingWindowPipeline
 from .constants import (
@@ -67,12 +68,36 @@ async def startup_event():
     print("="*60 + "\n")
     
     # Initialize components
-    model = Maya1Model()
+    # Reduce vLLM memory usage to allow more SNAC workers
+    # Lower gpu_memory_utilization and max_model_len to free up GPU memory
+    vllm_memory_util = float(os.environ.get("VLLM_GPU_MEMORY_UTILIZATION", "0.4"))
+    vllm_max_len = int(os.environ.get("VLLM_MAX_MODEL_LEN", "4096"))
+    
+    print(f"vLLM config: gpu_memory_utilization={vllm_memory_util}, max_model_len={vllm_max_len}")
+    
+    model = Maya1Model(
+        gpu_memory_utilization=vllm_memory_util,
+        max_model_len=vllm_max_len
+    )
     prompt_builder = Maya1PromptBuilder(model.tokenizer, model)
     
-    # Initialize SNAC decoder
-    snac_decoder = SNACDecoder(enable_batching=True, max_batch_size=64, batch_timeout_ms=15)
-    await snac_decoder.start_batch_processor()
+    # Initialize SNAC decoder (local or remote workers)
+    worker_urls_env = os.environ.get("SNAC_WORKER_URLS", "")
+    if worker_urls_env:
+        # Use remote decoder workers
+        worker_urls = [url.strip() for url in worker_urls_env.split(",") if url.strip()]
+        if worker_urls:
+            print(f"Using remote SNAC decoder workers: {worker_urls}")
+            snac_decoder = SNACDecoderClient(worker_urls=worker_urls)
+        else:
+            print("Warning: SNAC_WORKER_URLS is set but empty, falling back to local decoder")
+            snac_decoder = SNACDecoder(enable_batching=True, max_batch_size=64, batch_timeout_ms=15)
+            await snac_decoder.start_batch_processor()
+    else:
+        # Use local decoder (fallback)
+        print("Using local SNAC decoder (set SNAC_WORKER_URLS to use remote workers)")
+        snac_decoder = SNACDecoder(enable_batching=True, max_batch_size=64, batch_timeout_ms=15)
+        await snac_decoder.start_batch_processor()
     
     # Initialize pipelines
     pipeline = Maya1Pipeline(model, prompt_builder, snac_decoder)
@@ -88,8 +113,12 @@ async def shutdown_event():
     """Cleanup on shutdown."""
     print("\nShutting down Maya1 TTS API Server")
     
-    if snac_decoder and snac_decoder.is_running:
-        await snac_decoder.stop_batch_processor()
+    if snac_decoder:
+        if hasattr(snac_decoder, 'is_running') and snac_decoder.is_running:
+            await snac_decoder.stop_batch_processor()
+        elif hasattr(snac_decoder, 'close'):
+            # SNACDecoderClient
+            await snac_decoder.close()
 
 
 # ============================================================================
